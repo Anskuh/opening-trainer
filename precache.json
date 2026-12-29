@@ -1,5 +1,5 @@
 {
- "version": "f8d3a4af672f",
+ "version": "d68e22f766e0",
  "files": [
   "apple-touch-icon.png",
   "css/app.css",
@@ -15,6 +15,7 @@
   "js/engine.js",
   "js/github.js",
   "js/idb.js",
+  "js/lichess.js",
   "js/main.js",
   "js/merge.js",
   "js/pgn.js",
@@ -22,6 +23,7 @@
   "js/srs.js",
   "js/store.js",
   "js/sync.js",
+  "js/train-panel.js",
   "js/training.js",
   "js/util.js",
   "js/views/home.js",

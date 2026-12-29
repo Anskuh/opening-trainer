@@ -1,6 +1,9 @@
-// Anki-style spaced repetition (SM-2 with learning steps).
-// A card is one move you have to find: { state, due, ivl, ease, step, reps, lapses, created, last }.
-// state: 'learning' | 'review' | 'relearning'. Unseen positions have no card ("new").
+// Spaced repetition with FSRS-5 (the scheduler Anki uses), default weights.
+// A card is one move you have to find:
+//   { s, d, state, due, ivl, reps, lapses, created, last }
+//   s = stability in days (the interval at which you would still recall it with 90 % probability)
+//   d = difficulty 1..10, ivl = scheduled interval in days (0 while learning)
+//   state: 'learning' | 'review' | 'relearning'. Unseen positions have no card ("new").
 
 export const AGAIN = 0;
 export const HARD = 1;
@@ -12,20 +15,50 @@ const MIN = 60 * 1000;
 export const DAY = 24 * 60 * MIN;
 
 export const DEFAULT_SRS = {
-  // Learning happens inside the session (show → play from memory → recap); only a mistake brings
-  // a new move back after 10 minutes. Everything learned today is reviewed tomorrow.
-  learningSteps: [10], // minutes
-  relearningSteps: [10], // minutes
-  graduatingInterval: 1, // days
-  easyInterval: 4, // days
-  startingEase: 2.5,
-  minEase: 1.3,
-  easyBonus: 1.3,
-  hardFactor: 1.2,
-  lapseFactor: 0.3, // new interval after a lapse = old interval * lapseFactor
-  maxInterval: 365,
+  retention: 0.88, // target recall: lower means fewer reviews
+  maxInterval: 365, // days
   dayStartsAtHour: 4,
 };
+
+// FSRS-5 default parameters
+const W = [0.40255, 1.18385, 3.173, 15.69105, 7.1949, 0.5345, 1.4604, 0.0046, 1.54575, 0.1192, 1.01925,
+  1.9395, 0.11, 0.29605, 2.2698, 0.2315, 2.9898, 0.51655, 0.6621];
+const DECAY = -0.5;
+const FACTOR = 19 / 81; // so that retrievability(s, s) = 0.9
+const RELEARN_MINUTES = 10; // a missed move comes back in the same session
+
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+
+/** Probability of recalling a card with stability s after t days. */
+export function retrievability(t, s) {
+  return (1 + FACTOR * Math.max(0, t) / s) ** DECAY;
+}
+
+function intervalFor(s, retention) {
+  return (s / FACTOR) * (retention ** (1 / DECAY) - 1);
+}
+
+const initStability = g => W[g];
+const initDifficulty = g => clamp(W[4] - Math.exp(W[5] * g) + 1, 1, 10);
+
+function nextDifficulty(d, g) {
+  const rating = g + 1; // FSRS ratings are 1..4
+  const delta = -W[6] * (rating - 3);
+  const damped = d + delta * (10 - d) / 9;
+  return clamp(W[7] * initDifficulty(EASY) + (1 - W[7]) * damped, 1, 10);
+}
+
+function recallStability(d, s, r, g) {
+  const hard = g === HARD ? W[15] : 1;
+  const easy = g === EASY ? W[16] : 1;
+  return s * (Math.exp(W[8]) * (11 - d) * s ** -W[9] * (Math.exp(W[10] * (1 - r)) - 1) * hard * easy + 1);
+}
+
+function forgetStability(d, s, r) {
+  return Math.min(s, W[11] * d ** -W[12] * ((s + 1) ** W[13] - 1) * Math.exp(W[14] * (1 - r)));
+}
+
+const shortTermStability = (s, g) => s * Math.exp(W[17] * (g + 1 - 3 + W[18]));
 
 function fuzz(days) {
   if (days < 3) return days;
@@ -35,9 +68,10 @@ function fuzz(days) {
 
 /** Timestamp of the start of the "study day" containing t (days roll over at dayStartsAtHour). */
 export function dayStart(t, cfg = DEFAULT_SRS) {
-  const d = new Date(t - cfg.dayStartsAtHour * 3600 * 1000);
+  const hour = cfg.dayStartsAtHour ?? DEFAULT_SRS.dayStartsAtHour;
+  const d = new Date(t - hour * 3600 * 1000);
   d.setHours(0, 0, 0, 0);
-  return d.getTime() + cfg.dayStartsAtHour * 3600 * 1000;
+  return d.getTime() + hour * 3600 * 1000;
 }
 
 export function dayKey(t, cfg = DEFAULT_SRS) {
@@ -52,96 +86,73 @@ export function isDue(card, now, cfg = DEFAULT_SRS) {
   return card.due <= now + 20 * MIN; // allow learning ahead a little
 }
 
-export function newCard(now, cfg = DEFAULT_SRS) {
-  return { state: 'learning', due: now, ivl: 0, ease: cfg.startingEase, step: 0, reps: 0, lapses: 0, created: now, last: 0 };
-}
-
-function scheduleReview(card, days, now, cfg) {
-  card.state = 'review';
-  card.step = 0;
-  card.ivl = Math.min(cfg.maxInterval, Math.max(1, fuzz(Math.round(days))));
-  card.due = dayStart(now, cfg) + card.ivl * DAY;
-}
-
-/** A mistake with severity below this is "mild": no same-day repeat, smaller interval cut. */
-export const MILD = 0.75;
-
 /**
- * Apply a grade to a card (mutates and returns it).
- * severity (0..1) only matters for AGAIN: 1 = full Anki lapse; lower values (late moves in a line,
- * a single slip) cut the interval less and skip the same-day repeat.
+ * Cards written by the old SM-2 scheduler ({ ivl, ease, step }) get FSRS values. Safe to call on
+ * any card, any number of times: a card from a device that still runs the old version is simply
+ * converted again. The due date is kept, so nothing jumps around.
  */
-export function grade(card, g, now, cfg = DEFAULT_SRS, { severity = 1 } = {}) {
-  const c = card || newCard(now, cfg);
-  c.reps += 1;
-  c.last = now;
-  if (c.state === 'learning' || c.state === 'relearning') {
-    const steps = c.state === 'learning' ? cfg.learningSteps : cfg.relearningSteps;
-    if (g === AGAIN && severity < MILD) {
-      // a late slip on a move you are still learning: see it again tomorrow instead of in 10 minutes
-      scheduleReview(c, Math.max(1, Math.round((c.ivl || 1) * 0.7)), now, cfg);
-    } else if (g === AGAIN) {
-      c.step = 0;
-      c.due = now + steps[0] * MIN;
-    } else if (g === HARD) {
-      const cur = steps[c.step] ?? steps[steps.length - 1];
-      const next = steps[c.step + 1] ?? cur * 1.5;
-      c.due = now + ((cur + next) / 2) * MIN;
-    } else if (g === EASY) {
-      scheduleReview(c, c.state === 'learning' ? cfg.easyInterval : Math.max(c.ivl, 1) * 1.5, now, cfg);
-    } else {
-      c.step += 1;
-      if (c.step >= steps.length) {
-        scheduleReview(c, c.state === 'learning' ? cfg.graduatingInterval : Math.max(c.ivl, 1), now, cfg);
-      } else {
-        c.due = now + steps[c.step] * MIN;
-      }
-    }
+export function toFsrs(card) {
+  if (!card || card.s != null) return card;
+  card.s = card.state === 'review' ? Math.max(1, card.ivl || 1) : 0.5;
+  card.d = clamp(5 + (2.5 - (card.ease ?? 2.5)) * (4 / 1.2), 1, 10);
+  delete card.ease;
+  delete card.step;
+  return card;
+}
+
+function schedule(c, now, cfg) {
+  const retention = cfg.retention ?? DEFAULT_SRS.retention;
+  const max = cfg.maxInterval ?? DEFAULT_SRS.maxInterval;
+  const days = intervalFor(c.s, retention);
+  if (days < 0.5 && c.state !== 'review') {
+    // still shaky: again later today
+    c.ivl = 0;
+    c.due = now + Math.max(RELEARN_MINUTES, Math.round(days * 24 * 60)) * MIN;
+    return;
+  }
+  c.state = 'review';
+  c.ivl = Math.min(max, Math.max(1, fuzz(Math.round(days))));
+  c.due = dayStart(now, cfg) + c.ivl * DAY;
+}
+
+/** Apply a grade to a card (mutates and returns it; creates one for a new move). */
+export function grade(card, g, now, cfg = DEFAULT_SRS) {
+  if (!card) {
+    const c = { s: initStability(g), d: initDifficulty(g), state: 'learning', due: now, ivl: 0, reps: 1, lapses: 0, created: now, last: now };
+    if (g === AGAIN) c.due = now + RELEARN_MINUTES * MIN;
+    else schedule(c, now, cfg);
     return c;
   }
-  // review card
-  const overdue = Math.max(0, (dayStart(now, cfg) - c.due) / DAY);
+  const c = toFsrs(card);
+  const elapsed = c.last ? (now - c.last) / DAY : 0;
+  const r = retrievability(elapsed, c.s);
+  c.d = nextDifficulty(c.d, g);
+  if (elapsed < 1 && c.last) c.s = shortTermStability(c.s, g);
+  else c.s = g === AGAIN ? forgetStability(c.d, c.s, r) : recallStability(c.d, c.s, r, g);
+  c.s = Math.max(0.1, c.s);
+  c.reps += 1;
+  c.last = now;
   if (g === AGAIN) {
-    c.lapses += 1;
-    c.ease = Math.max(cfg.minEase, c.ease - 0.2 * severity);
-    // keep more of the interval the milder the mistake (severity 1 -> lapseFactor, 0 -> everything)
-    const keep = cfg.lapseFactor + (1 - cfg.lapseFactor) * (1 - severity);
-    const ivl = Math.max(1, Math.round(c.ivl * keep));
-    if (severity < MILD) {
-      scheduleReview(c, ivl, now, cfg);
-    } else {
-      c.ivl = ivl;
-      c.state = 'relearning';
-      c.step = 0;
-      c.due = now + cfg.relearningSteps[0] * MIN;
-    }
-  } else if (g === HARD) {
-    c.ease = Math.max(cfg.minEase, c.ease - 0.15);
-    scheduleReview(c, Math.max(c.ivl + 1, c.ivl * cfg.hardFactor), now, cfg);
-  } else if (g === GOOD) {
-    scheduleReview(c, Math.max(c.ivl + 1, (c.ivl + overdue / 2) * c.ease), now, cfg);
+    if (c.state === 'review') c.lapses += 1;
+    c.state = c.state === 'review' ? 'relearning' : c.state;
+    c.ivl = 0;
+    c.due = now + RELEARN_MINUTES * MIN;
   } else {
-    c.ease += 0.15;
-    scheduleReview(c, Math.max(c.ivl + 2, (c.ivl + overdue) * c.ease * cfg.easyBonus), now, cfg);
+    schedule(c, now, cfg);
   }
   return c;
 }
 
 /**
- * A move that is not due yet, answered correctly while playing through a line. If at least half of
- * its interval has passed, it counts as an early review: the next interval is based on the time
- * that actually passed (like Anki's "review ahead"), so it never shrinks. Returns true if credited.
+ * Does playing this move now count as a review? Due moves and mistakes always count. A move that is
+ * not due counts once a day has passed since you last saw it: FSRS credits it by how likely you were
+ * to remember it, so moves you meet often in other lines stop coming due on their own. Seeing the
+ * same move several times in one day does not inflate its interval.
  */
-export function reviewEarly(card, g, now, cfg = DEFAULT_SRS) {
-  if (!card || card.state !== 'review' || g === AGAIN || !card.last) return false;
-  const elapsed = (now - card.last) / DAY;
-  if (elapsed < card.ivl * 0.5) return false;
-  const factor = g === HARD ? cfg.hardFactor : card.ease;
-  const days = Math.max(card.ivl, elapsed * factor);
-  card.reps += 1;
-  card.last = now;
-  scheduleReview(card, days, now, cfg);
-  return true;
+export function countsAsReview(card, g, now, cfg = DEFAULT_SRS) {
+  if (!card) return true;
+  if (g === AGAIN || isDue(card, now, cfg)) return true;
+  return !card.last || now - card.last >= DAY;
 }
 
 /** new | learning | young | mature (Anki's categories; mature = interval >= 21 days). */

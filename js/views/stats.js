@@ -79,7 +79,7 @@ export async function render(root) {
     kpi('Mature', `${pct(counts.mature, counts.total)}%`, `${counts.mature.toLocaleString()} moves with interval ≥ 21 days`),
     kpi('Retention (30 days)', ret30.rate === null ? '–' : `${Math.round(ret30.rate * 100)}%`,
       `young ${retYoung.rate === null ? '–' : `${Math.round(retYoung.rate * 100)}%`} · mature ${retMature.rate === null ? '–' : `${Math.round(retMature.rate * 100)}%`}`),
-    kpi('Due today', dueNow.toLocaleString(), dueNow ? h('a', { href: '#/train/review' }, 'Start review') : 'all caught up'),
+    kpi('Due today', dueNow.toLocaleString(), dueNow ? h('a', { href: '#/train/session' }, 'Train now') : 'all caught up'),
     kpi('Streak', `${cur} day${cur === 1 ? '' : 's'}`, `longest: ${best} day${best === 1 ? '' : 's'}`),
     kpi('Study time', fmtDuration(studyTime(0)), `this week ${fmtDuration(studyTime(dayStart(now, cfg) - 6 * DAY))}`),
     kpi('Moves answered', data.log.length.toLocaleString(), `avg. think time ${(avgMs / 1000).toFixed(1)} s`)));
@@ -204,14 +204,14 @@ export async function render(root) {
     }
     const cards = ks.map(k => data.cards[k]).filter(Boolean);
     const lapses = cards.reduce((a, cc) => a + cc.lapses, 0);
-    const ease = cards.length ? cards.reduce((a, cc) => a + cc.ease, 0) / cards.length : null;
+    const diff = cards.length ? cards.reduce((a, cc) => a + (cc.d ?? 5), 0) / cards.length : null;
     const due = cards.filter(cc => cc.due < dayStart(now, cfg) + DAY).length;
-    return { src, c, ret: n ? `${pct(ok, n)}%` : '–', lapses, ease, due };
+    return { src, c, ret: n ? `${pct(ok, n)}%` : '–', lapses, diff, due };
   });
   root.append(h('div.panel', { style: { marginTop: '16px' } },
     h('div.row', h('h3', 'Mastery by opening'), h('div.spacer'), legend()),
     h('table.stat-table',
-      h('thead', h('tr', h('th', 'Opening'), h('th.r', 'Moves'), h('th', 'Progress'), h('th.r', 'Seen'), h('th.r', 'Mature'), h('th.r', 'Retention 30d'), h('th.r', 'Lapses'), h('th.r', 'Avg. ease'), h('th.r', 'Due'))),
+      h('thead', h('tr', h('th', 'Opening'), h('th.r', 'Moves'), h('th', 'Progress'), h('th.r', 'Seen'), h('th.r', 'Mature'), h('th.r', 'Retention 30d'), h('th.r', 'Lapses'), h('th.r', 'Avg. difficulty'), h('th.r', 'Due'))),
       h('tbody', courseRows.map(r => h('tr',
         h('td', sourceTitle(r.src)),
         h('td.r.num', r.c.total),
@@ -220,13 +220,13 @@ export async function render(root) {
         h('td.r.num', `${pct(r.c.mature, r.c.total)}%`),
         h('td.r.num', r.ret),
         h('td.r.num', r.lapses),
-        h('td.r.num', r.ease ? r.ease.toFixed(2) : '–'),
+        h('td.r.num', r.diff ? r.diff.toFixed(1) : '–'),
         h('td.r.num', r.due || '–')))))));
 
   // ---------------------------------------------------------------- hardest moves
   const hardest = Object.entries(data.cards)
-    .filter(([, c]) => c.lapses > 0 || c.ease < 2.5)
-    .sort((a, b) => b[1].lapses - a[1].lapses || a[1].ease - b[1].ease)
+    .filter(([, c]) => c.lapses > 0 || (c.d ?? 5) >= 6)
+    .sort((a, b) => b[1].lapses - a[1].lapses || (b[1].d ?? 5) - (a[1].d ?? 5))
     .slice(0, 20);
   const pathText = p => {
     const sans = p.split(' ');
@@ -241,14 +241,14 @@ export async function render(root) {
     h('h3', 'Your hardest moves'),
     h('div.sub.muted.small', { style: { marginBottom: '8px' } }, 'Most forgotten moves. Click one to study the position – adding a note about the idea often helps.'),
     hardest.length ? h('table.stat-table',
-      h('thead', h('tr', h('th', 'Move'), h('th', 'Game'), h('th.r', 'Lapses'), h('th.r', 'Ease'), h('th.r', 'Next review'), h('th.r', 'Last seen'))),
+      h('thead', h('tr', h('th', 'Move'), h('th', 'Game'), h('th.r', 'Lapses'), h('th.r', 'Difficulty'), h('th.r', 'Next review'), h('th.r', 'Last seen'))),
       h('tbody', hardest.map(([, c]) => {
         const meta = lib.games.get(c.g);
         return h('tr.click', { onclick: () => { location.hash = `#/study/${encodeURIComponent(c.g)}?path=${encodeURIComponent(c.p)}`; } },
           h('td', h('b', pathText(c.p || ''))),
           h('td', meta ? gameTitle(meta.headers) : h('span.faint', 'removed')),
           h('td.r.num', c.lapses),
-          h('td.r.num', c.ease.toFixed(2)),
+          h('td.r.num', (c.d ?? 5).toFixed(1)),
           h('td.r.num', describeInterval(c, now)),
           h('td.r.num', c.last ? fmtDate(c.last) : '–'));
       }))) : h('p.muted', 'No problem moves yet – keep training!')));

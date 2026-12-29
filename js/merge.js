@@ -53,6 +53,14 @@ function mergeNotes(a, b) {
   return { notes, notesDeleted: deleted };
 }
 
+/** Lichess studies: per study the newest event wins (added again after a removal, or removed). */
+function mergeStudies(a = {}, b = {}) {
+  const out = { ...a };
+  const last = s => Math.max(s.added || 0, s.removed || 0);
+  for (const [id, s] of Object.entries(b)) if (!out[id] || last(s) > last(out[id])) out[id] = s;
+  return out;
+}
+
 function maxPerKey(a = {}, b = {}) {
   const out = { ...a };
   for (const [k, v] of Object.entries(b)) out[k] = Math.max(out[k] || 0, v);
@@ -88,6 +96,7 @@ export function mergeUserData(local, remoteData) {
     .sort((x, y) => x.start - y.start);
   Object.assign(out, mergeNotes(local, remote));
   out.newLines = maxPerKey(local.newLines, remote.newLines);
+  out.studies = mergeStudies(local.studies, remote.studies);
   out.settingsVersion = Math.max(local.settingsVersion || 0, remote.settingsVersion || 0);
   return out;
 }

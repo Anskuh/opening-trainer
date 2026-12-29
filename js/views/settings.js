@@ -1,7 +1,6 @@
 import { h, toast, modal } from '../util.js';
 import { data, save, DEFAULT_SETTINGS, loadLibrary } from '../store.js';
 import { BOARD_THEMES } from '../board.js';
-import { DEFAULT_SRS } from '../srs.js';
 import { cacheClear } from '../idb.js';
 import { invalidateRepertoire } from '../training.js';
 import { syncPanel } from './sync-panel.js';
@@ -24,41 +23,24 @@ export async function render(root) {
       },
     });
   const check = (key, label) => h('label.check', h('input', { type: 'checkbox', checked: !!s[key], onchange: e => { s[key] = e.target.checked; save('settings'); } }), label);
-  const steps = (key) => h('input', {
-    type: 'text', value: s.srs[key].join(' '), style: { width: '160px' },
-    onchange: e => {
-      const arr = e.target.value.split(/[\s,]+/).map(Number).filter(v => v > 0);
-      if (arr.length) { s.srs[key] = arr; save('settings'); } else e.target.value = s.srs[key].join(' ');
-    },
-  });
   const row = (label, control, help) => [h('label', label), h('div', control), help ? h('div.help', help) : null];
+  const recall = h('select', {
+    onchange: e => { s.srs.retention = Number(e.target.value); save('settings'); },
+  }, [[0.8, '80 % – fewest reviews'], [0.85, '85 %'], [0.88, '88 % – recommended'], [0.9, '90 %'], [0.95, '95 % – most reviews']]
+    .map(([v, label]) => h('option', { value: v, selected: Math.abs(s.srs.retention - v) < 0.001 }, label)));
 
   root.append(h('h1', 'Settings'));
   const sync = syncPanel();
   root.append(sync.el);
   root.append(h('div.panel', h('h2', 'Training'), h('div.settings-grid',
-    row('New lines per day', num(s, 'newLinesPerDay', { min: 0, max: 200 }), 'How many new lines “Learn” introduces per day.'),
-    row('Line depth (moves)', num(s, 'maxMoves', { min: 2, max: 80 }), 'Lines are cut off after this many full moves. Lower = shorter, more focused lines.'),
-    row('Foundation first', check('stagedLearning', 'Learn every line up to a certain move before going deeper'),
-      'New lines are learned in stages: first all variations up to the first depth, then up to the next one, and so on until the full line depth.'),
-    row('Stage depths (moves)', h('input', {
-      type: 'text', value: (s.learnStages || []).join(' '), style: { width: '160px' },
-      onchange: e => {
-        const arr = [...new Set(e.target.value.split(/[\s,]+/).map(Number).filter(v => v > 0))].sort((a, b) => a - b);
-        if (arr.length) { s.learnStages = arr; save('settings'); } else e.target.value = s.learnStages.join(' ');
-      },
-    }), `E.g. “10” = stage 1 up to move 10, stage 2 the rest up to move ${s.maxMoves}. Several numbers (e.g. “6 12”) give more stages.`),
-    row('Slow answer (seconds)', num(s, 'slowSeconds', { min: 3, max: 300 }), 'A correct move slower than this is graded “Hard” instead of “Good”.'),
-    row('Mistakes before the answer is shown', num(s, 'mistakesBeforeAnswer', { min: 1, max: 10 })),
-    row('Away detection (minutes)', num(s, 'afkMinutes', { min: 0, max: 60 }), 'A training session stops after this long without any mouse, keyboard or move activity. The time away is not counted as study time. 0 = off.'),
-    row('Always play myself up to move', num(s, 'alwaysPlayUntil', { min: 0, max: 80 }), 'In reviews you play all your moves up to this move number yourself, due or not. Later moves are only asked when they are due (if auto-play is on).'),
-    row('Combine similar lines (min. shared moves)', num(s, 'combineMinMoves', { min: 0, max: 40 }), 'In reviews, lines that share at least this many moves – and at least 60 % of the shorter line – are played as one tree: after a branch the board goes back to where the next branch starts. 0 = off.'),
+    row('Target recall', recall, 'How sure you want to be of remembering a move when it comes back. Lower means fewer reviews but more forgotten moves. Scheduling uses FSRS, the scheduler of Anki.'),
+    row('New lines per day', num(s, 'newLinesPerDay', { min: 0, max: 200 }), 'New lines only get time in a session when your due reviews fit – with a backlog you catch up first.'),
+    row('Line depth (moves)', num(s, 'maxMoves', { min: 2, max: 80 }), 'Lines are cut off after this many full moves. New lines are learned up to move 10 first, then deeper.'),
+    row('Away detection (minutes)', num(s, 'afkMinutes', { min: 0, max: 60 }), 'A training session stops after this long without any activity. The time away is not counted as study time. 0 = off.'),
     row('Opponent reply delay (ms)', num(s, 'autoplayDelay', { min: 0, max: 3000, step: 50 })),
     row('During training', h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
       check('showCommentsInDrill', 'Show the author’s comments'),
       check('showNotesInDrill', 'Show my notes'),
-      check('autoplayKnown', 'In reviews, auto-play later moves I know that are not due yet'),
-      check('forgiveLateSlips', 'Forgive single slips late in a line (they come back in a few days, not today)'),
       check('sound', 'Sounds'))))));
 
   root.append(h('div.panel', h('h2', 'Board'), h('div.settings-grid',
@@ -73,19 +55,10 @@ export async function render(root) {
         },
       }, h('span', { style: { display: 'inline-block', width: '14px', height: '14px', background: `linear-gradient(135deg, ${light} 50%, ${dark} 50%)`, borderRadius: '3px' } }), name)))))));
 
-  root.append(h('div.panel', h('h2', 'Spaced repetition'),
-    h('p.muted.small', 'Anki-style scheduling. The defaults work well; change only if you know what you are doing.'),
+  root.append(h('div.panel', h('h2', 'Scheduling details'),
     h('div.settings-grid',
-      row('Learning steps (minutes)', steps('learningSteps'), 'Default “10”: a new move you get wrong comes back after 10 minutes; a correct one graduates and is reviewed tomorrow.'),
-      row('Relearning steps (minutes)', steps('relearningSteps')),
-      row('Graduating interval (days)', num(s.srs, 'graduatingInterval', { min: 1, max: 30 })),
-      row('Starting ease', num(s.srs, 'startingEase', { min: 1.3, max: 5, step: 0.05 }), 'Multiplier for the next interval after a correct answer.'),
-      row('Interval after forgetting', num(s.srs, 'lapseFactor', { min: 0, max: 1, step: 0.05 }), 'Share of the old interval kept when you forget a move.'),
-      row('Maximum interval (days)', num(s.srs, 'maxInterval', { min: 7, max: 3650 })),
-      row('New day starts at (hour)', num(s.srs, 'dayStartsAtHour', { min: 0, max: 12 }))),
-    h('div', { style: { marginTop: '12px' } }, h('button.btn.small', {
-      onclick: () => { data.settings.srs = { ...DEFAULT_SRS }; save('settings'); location.reload(); },
-    }, 'Reset to defaults'))));
+      row('Maximum interval (days)', num(s.srs, 'maxInterval', { min: 7, max: 3650 }), 'No move waits longer than this between reviews.'),
+      row('New day starts at (hour)', num(s.srs, 'dayStartsAtHour', { min: 0, max: 12 })))));
 
   const choicesBox = h('div');
   const drawChoices = () => choicesBox.replaceChildren(choicesList(drawChoices));
@@ -140,11 +113,11 @@ export async function render(root) {
 
   root.append(h('div.panel', h('h2', 'Keyboard shortcuts'), h('div.settings-grid',
     row('Study', h('span', h('kbd', '←'), ' ', h('kbd', '→'), ' move · ', h('kbd', '↑'), ' ', h('kbd', '↓'), ' switch variation · ', h('kbd', 'Home'), ' ', h('kbd', 'End'), ' · ', h('kbd', 'F'), ' flip · ', h('kbd', 'N'), ' next-move arrows')),
-    row('Training', h('span', h('kbd', 'H'), ' hint · ', h('kbd', 'S'), ' show move · ', h('kbd', 'U'), ' misclick · ', h('kbd', 'Space'), ' next line')),
+    row('Training', h('span', h('kbd', 'H'), ' hint · ', h('kbd', 'S'), ' show move · ', h('kbd', 'U'), ' misclick · ', h('kbd', 'Space'), ' next')),
     row('Arrows', h('span', 'Right-click-drag on any board to draw your own arrows and circles.')))));
 
   root.append(h('p.small.faint', { style: { marginTop: '12px' } },
-    `Defaults: ${DEFAULT_SETTINGS.newLinesPerDay} new lines/day, depth ${DEFAULT_SETTINGS.maxMoves} moves. `
+    `Defaults: ${DEFAULT_SETTINGS.newLinesPerDay} new lines/day, depth ${DEFAULT_SETTINGS.maxMoves} moves, target recall 88 %. `
     + 'Library folders and the port can be changed in config.json.'));
 
   return () => sync.dispose();

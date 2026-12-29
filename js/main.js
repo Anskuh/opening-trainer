@@ -1,4 +1,4 @@
-import { loadUserData, loadLibrary, data, bus, lib } from './store.js';
+import { loadUserData, loadLibrary, refreshStudies, data, bus, lib } from './store.js';
 import { setBoardTheme } from './board.js';
 import { repertoire, dueKeys } from './training.js';
 import { api, detectMode, isServer } from './api.js';
@@ -127,7 +127,8 @@ async function init() {
   document.body.classList.toggle('on-device', !isServer());
   if (!isServer()) registerOffline();
   try {
-    await Promise.all([loadUserData(), loadLibrary()]);
+    await loadUserData(); // first: the library includes the Lichess studies listed in your data
+    await loadLibrary();
   } catch (e) {
     document.getElementById('view').replaceChildren(h('div.panel.error', h('h2', 'Could not load your data'), h('pre', String(e.message || e))));
     return;
@@ -140,8 +141,13 @@ async function init() {
     if (['selection', 'cards', 'settings'].includes(e.detail)) updateDueBadge();
   });
   bus.addEventListener('library', updateDueBadge);
+  // a study changed on Lichess: refresh overview pages (never a running session)
+  bus.addEventListener('studies', () => {
+    if (routeName === 'home' || routeName === 'library' || (routeName === 'train' && !location.hash.includes('/train/'))) route();
+  });
   // new progress from the other device: refresh overview pages, but never a running session
   bus.addEventListener('synced', () => {
+    refreshStudies(); // a study added on the other device is downloaded here
     updateDueBadge();
     if (routeName === 'home' || routeName === 'stats' || (routeName === 'train' && !location.hash.includes('/train/'))) route();
   });
@@ -150,6 +156,10 @@ async function init() {
   updateDueBadge();
   startAutoSync(bus);
   syncNow();
+  // Lichess studies: check for edits now, every 30 minutes, and when the connection comes back
+  refreshStudies();
+  setInterval(refreshStudies, 30 * 60 * 1000);
+  window.addEventListener('online', () => refreshStudies());
   // keeps the server alive while the app is open (it shuts down when idle)
   if (isServer()) setInterval(() => api.ping().catch(() => {}), 60 * 1000);
 }

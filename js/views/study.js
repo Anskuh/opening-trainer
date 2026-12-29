@@ -3,6 +3,7 @@ import {
   data, lib, save, saveNow, getGame, gameTitle, gameSubtitle, chapterTitle, sourceTitle, gameColor, defaultColor, loadLibrary, deleteNote,
 } from '../store.js';
 import { api, isServer } from '../api.js';
+import { isStudyId } from '../lichess.js';
 import { createBoard, nodeShapes } from '../board.js';
 import { normFen, moveNumber, nagText, MOVE_NAGS, NAG_SYMBOLS, NAG_NAMES, turnOf, repertoireChild, findBySanPath, sanPath, toPgn } from '../pgn.js';
 import { sound } from '../sound.js';
@@ -71,7 +72,9 @@ export async function render(root, { parts, query }) {
   const nextBtn = h('button.btn', { title: 'Show arrows for the moves in the file from here (N)', onclick: () => { showNext = !showNext; nextBtn.classList.toggle('primary', showNext); show(); } }, 'Arrows: next moves');
   const engineBtn = h('button.btn', { title: 'Stockfish analysis (E)', onclick: () => toggleEngine() }, '⚙ Engine');
   const enginePanel = h('div.panel.engine-panel', { hidden: true });
-  let editMode = query.get('edit') === '1' && isServer();
+  // Lichess chapters are edited on Lichess (the change comes back here by itself)
+  const editable = isServer() && !isStudyId(meta.chapter.id);
+  let editMode = query.get('edit') === '1' && editable;
   const editBtn = h('button.btn', { title: 'Edit this entry: delete variations, comments, … (changes the PGN file)', onclick: () => { editMode = !editMode; editBtn.classList.toggle('primary', editMode); drawEditPanel(); } }, '✎ Edit');
   editBtn.classList.toggle('primary', editMode);
   const editPanel = h('div.panel.edit-panel', { hidden: true });
@@ -85,7 +88,8 @@ export async function render(root, { parts, query }) {
         nav('▶', 'Forward (→)', () => cur.children[0] && go(cur.children[0])),
         nav('⏭', 'End of line (End)', () => go(lineEnd(cur))),
         nav('⇅', 'Flip board (F)', () => board.flip()),
-        nextBtn, engineBtn, isServer() ? editBtn : null)),
+        nextBtn, engineBtn, editable ? editBtn : null,
+        meta.chapter.url ? h('a.btn', { href: meta.chapter.url, target: '_blank', rel: 'noopener', title: 'Edit this chapter on Lichess – the change shows up here automatically' }, '✎ Edit on Lichess ↗') : null)),
     h('div.side-col',
       h('div.study-head',
         h('div.row',

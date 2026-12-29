@@ -1,8 +1,9 @@
 import { h, clear, toast, modal, choose, colorName } from '../util.js';
 import {
-  data, lib, save, loadLibrary, getGame, gameTitle, gameSubtitle, isModelGame, chapterTitle, sourceTitle,
+  data, lib, save, loadLibrary, refreshStudies, getGame, gameTitle, gameSubtitle, isModelGame, chapterTitle, sourceTitle,
   defaultColor, isModelSource, MODEL_FOLDER,
 } from '../store.js';
+import { parseStudyUrl, fetchStudy, forgetStudy, studyUrl, isStudyId, STUDY_PREFIX } from '../lichess.js';
 import { guessColor } from '../pgn.js';
 import { repertoire } from '../training.js';
 import { categoryCounts, stackBar, colorSeg, legend } from '../components.js';
@@ -35,7 +36,8 @@ export async function render(root, { parts }) {
       h('div.spacer'),
       isServer() ? h('button.btn', { onclick: rescan }, '⟳ Rescan') : null,
       isServer() ? h('button.btn', { onclick: () => api.openFolder('openings') }, 'Open openings folder') : null,
-      isServer() ? h('button.btn.primary', { onclick: () => addOpeningsDialog(rescan) }, '+ Add openings') : null),
+      isServer() ? h('button.btn', { onclick: () => addOpeningsDialog(rescan) }, '+ PGN files') : null,
+      h('button.btn.primary', { onclick: () => addStudyDialog() }, '+ Lichess study')),
     h('div.lib-layout', tree, main));
 
   // per-game progress from the current repertoire (only selected games have cards)
@@ -85,6 +87,7 @@ export async function render(root, { parts }) {
             location.hash = `#/library/${encodeURIComponent(src.id)}`;
           },
         }, h('span.caret', '▸'), h('span', sourceTitle(src)),
+        src.kind === 'lichess' ? h('span.tag.lichess', { title: 'Lichess study – updates automatically' }, 'Lichess') : null,
         sel ? h('span.count.training', { title: `${sel} entries in training` }, `● ${sel}`) : h('span.count', src.chapters.length)),
         h('div.ch-list', [...groups.entries()].map(([group, chs]) => [
           group ? h('div.grp-label', group) : null,
@@ -135,8 +138,7 @@ export async function render(root, { parts }) {
           : `${ids.length} ${theory.length ? 'theory entries' : 'entries'} · not in training`)),
       !all ? h(`button.btn${big ? '.primary' : '.small'}`, { onclick: () => setTraining(ids) }, sel ? 'Train all' : 'Train') : null,
       sel ? h(`button.btn.ghost${big ? '' : '.small'}`, { onclick: () => setTraining(allIds(chapters), false) }, 'Stop training') : null,
-      big && sel ? h('a.btn', { href: `#/train/review?source=${encodeURIComponent(chapters[0].source.id)}` }, 'Review') : null,
-      big && sel ? h('a.btn', { href: `#/train/learn?source=${encodeURIComponent(chapters[0].source.id)}` }, 'Learn') : null);
+      big && sel ? h('a.btn', { href: `#/train/session?source=${encodeURIComponent(chapters[0].source.id)}`, title: 'A session with only this opening' }, '▶ Session') : null);
   }
 
   function drawSource(src) {
@@ -160,6 +162,7 @@ export async function render(root, { parts }) {
             h('div.muted', [src.author, `${src.chapters.length} chapters`, `${allIds(src.chapters).length} entries`].filter(Boolean).join(' · '))),
           h('div', h('div.small.muted', models ? 'Side (if you train these)' : 'I play this opening as'),
             colorSeg(color, v => setSourceColor(src, v), { allowNone: true }))),
+        src.kind === 'lichess' ? studyBar(src) : null,
         models
           ? h('p.muted', 'Complete games, kept apart from the theory so they don’t end up in your drills by accident. Study them to see the typical plans in action.')
           : trainingBar(`Train ${sourceTitle(src)}`, src.chapters, { big: true }),
@@ -191,7 +194,7 @@ export async function render(root, { parts }) {
               drawMain();
             }, { allowNone: true }))),
         !isModelSource(src) ? trainingBar(`Train “${chapterTitle(ch)}”`, [ch], { big: true }) : null,
-        nModels && theory.length && !isModelSource(src) && isServer()
+        nModels && theory.length && !isModelSource(src) && isServer() && !isStudyId(ch.id)
           ? h('div.hint-box', `This chapter mixes ${theory.length} theory entries with ${nModels} model games. `,
             h('a', { href: '#', onclick: e => { e.preventDefault(); organizeDialog(ch); } }, 'Move the model games to “Model games”'), '.')
           : null,
@@ -199,7 +202,8 @@ export async function render(root, { parts }) {
           h('a.btn', { href: `#/study/${encodeURIComponent(ch.gameIds[0])}` }, 'Study'),
           h('a.btn', { href: `#/train/practice?chapter=${encodeURIComponent(ch.id)}` }, 'Practice chapter'),
           h('div.spacer'),
-          isServer() ? h('button.btn.ghost', { onclick: () => organizeDialog(ch), title: 'Move this chapter to another opening folder' }, '📁 Organize…') : null),
+          ch.url ? h('a.btn.ghost', { href: ch.url, target: '_blank', rel: 'noopener', title: 'Edit this chapter on Lichess – the change shows up here automatically' }, 'Open on Lichess ↗') : null,
+          isServer() && !isStudyId(ch.id) ? h('button.btn.ghost', { onclick: () => organizeDialog(ch), title: 'Move this chapter to another opening folder' }, '📁 Organize…') : null),
         gameTable(ch.gameIds),
         h('div', { style: { marginTop: '12px' } }, legend())));
   }
@@ -230,6 +234,90 @@ export async function render(root, { parts }) {
             h('a.btn.small', { href: `#/study/${encodeURIComponent(gid)}` }, 'Study'), ' ',
             h('a.btn.small', { href: `#/train/practice?game=${encodeURIComponent(gid)}` }, 'Practice')));
       })));
+  }
+
+  // ---------------------------------------------------------------- Lichess studies
+  function studyBar(src) {
+    const ago = t => {
+      const min = Math.round((Date.now() - t) / 60000);
+      if (min < 2) return 'just now';
+      if (min < 90) return `${min} min ago`;
+      if (min < 36 * 60) return `${Math.round(min / 60)} h ago`;
+      return new Date(t).toLocaleDateString();
+    };
+    const checkBtn = h('button.btn.small', {
+      onclick: async () => {
+        checkBtn.disabled = true;
+        checkBtn.textContent = 'Checking…';
+        const changed = await refreshStudies({ force: true });
+        toast(changed ? 'Study updated from Lichess' : 'No changes on Lichess', 'good');
+        if (!changed) drawMain();
+      },
+    }, '⟳ Check for changes');
+    return h('div.hint-box.study-bar',
+      h('div.grow',
+        h('b', 'Lichess study'),
+        h('div.small.muted', `Changes you make on Lichess show up here automatically (checked every 30 minutes). Last downloaded ${ago(src.fetchedAt)}.`)),
+      h('a.btn.small', { href: src.url, target: '_blank', rel: 'noopener' }, 'Open on Lichess ↗'),
+      checkBtn,
+      h('button.btn.small.ghost', { onclick: () => removeStudy(src) }, 'Remove'));
+  }
+
+  function addStudyDialog() {
+    const input = h('input', { type: 'url', placeholder: 'https://lichess.org/study/…', style: { width: '100%' } });
+    const train = h('input', { type: 'checkbox', checked: true });
+    const status = h('p.small.muted');
+    const m = modal('Add a Lichess study', h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+      h('p.muted', 'Paste the link of a study (public or unlisted). Each chapter becomes a chapter here, and the side you train comes from the chapter’s board orientation on Lichess. '
+        + 'When you change the study on Lichess, the changes show up here automatically – on the laptop and the phone.'),
+      input,
+      h('label.check', train, 'Start training it right away'),
+      status),
+    [{
+      label: 'Add study', primary: true,
+      onClick: async close => {
+        const parsed = parseStudyUrl(input.value);
+        if (!parsed) return toast('That doesn’t look like a Lichess study link', 'error');
+        status.textContent = 'Downloading from Lichess…';
+        let res;
+        try {
+          res = await fetchStudy(parsed.studyId);
+        } catch (e) {
+          status.textContent = '';
+          return toast(e.message, 'error');
+        }
+        data.studies = { ...data.studies, [parsed.studyId]: { url: studyUrl(parsed.studyId), title: res.title, added: Date.now() } };
+        save('studies');
+        await loadLibrary();
+        close();
+        const src = lib.sources.find(s => s.id === `${STUDY_PREFIX}${parsed.studyId}`);
+        if (!src) return;
+        toast(`“${res.title}” added: ${src.chapters.length} chapter${src.chapters.length === 1 ? '' : 's'}`, 'good');
+        if (train.checked) {
+          // a link to one chapter trains just that chapter
+          const chapters = parsed.chapterId ? src.chapters.filter(c => c.id.endsWith(`/${parsed.chapterId}`)) : src.chapters;
+          await setTraining((chapters.length ? chapters : src.chapters).flatMap(c => c.gameIds));
+        }
+        location.hash = `#/library/${encodeURIComponent(src.id)}`;
+      },
+    }]);
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') m.el.querySelector('.modal-actions .btn.primary').click(); });
+    input.focus();
+    return m;
+  }
+
+  async function removeStudy(src) {
+    const ok = await choose('Remove this study?',
+      `“${sourceTitle(src)}” is removed from the library on all your devices and from training. Your progress on its moves is kept – if another chapter or study has the same positions, they stay learned.`,
+      [{ label: 'Remove', value: true, primary: true }, { label: 'Cancel', value: false }]);
+    if (!ok) return;
+    data.studies = { ...data.studies, [src.studyId]: { ...data.studies[src.studyId], removed: Date.now() } };
+    for (const g of allIds(src.chapters)) delete data.selection[g];
+    save('selection');
+    await forgetStudy(src.studyId);
+    await loadLibrary();
+    toast('Study removed');
+    location.hash = '#/library';
   }
 
   // ---------------------------------------------------------------- actions

@@ -1,30 +1,28 @@
 // User data (progress, notes, settings) + the opening library and parsed games.
 import { api } from './api.js';
-import { DEFAULT_SRS, dayStart, DAY } from './srs.js';
+import { DEFAULT_SRS, toFsrs } from './srs.js';
 import { splitGames, parseGame } from './pgn.js';
 import { cacheGet, cacheSet } from './idb.js';
 import { debounce } from './util.js';
+import { isStudyId, studySource, chapterPgn, refreshStudy } from './lichess.js';
 
 export const DEFAULT_SETTINGS = {
   maxMoves: 25, // training depth per line, in full moves
   newLinesPerDay: 5,
+  sessionMinutes: 10, // length of a training session
   boardTheme: 'brown',
   sound: true,
-  slowSeconds: 20, // a correct move slower than this counts as "Hard"
   autoplayDelay: 150, // ms before the opponent replies
-  mistakesBeforeAnswer: 2,
   showCommentsInDrill: true,
   showNotesInDrill: true,
-  autoplayKnown: true, // in reviews, auto-play later moves you know that are not due
-  alwaysPlayUntil: 10, // ...but up to this move number you always play your moves yourself
-  combineMinMoves: 4, // reviews: lines sharing at least this many moves (and 60 % of the shorter line) are played as one tree (0 = off)
-  forgiveLateSlips: true, // a single mistake deep in a line costs less than an early one
   engineDepth: 22, // Stockfish search depth in Study
   afkMinutes: 2, // stop a training session after this long without any activity (0 = never)
-  stagedLearning: true, // foundation first: learn all lines up to learnStages[0], then deeper
-  learnStages: [10], // full moves; the last stage is always maxMoves (so: two stages)
   srs: { ...DEFAULT_SRS },
 };
+
+// settings of version 1, now fixed in the training flow
+const REMOVED_SETTINGS = ['slowSeconds', 'mistakesBeforeAnswer', 'autoplayKnown', 'alwaysPlayUntil', 'combineMinMoves',
+  'forgiveLateSlips', 'stagedLearning', 'learnStages'];
 
 // ------------------------------------------------------------------ user data
 
@@ -37,13 +35,14 @@ export const DEFAULT_SETTINGS = {
  * data.log                 = [[time, cardKey, grade, ms, mode, ply]]
  * data.sessions            = [{ start, end, mode, lines, moves, mistakes }]
  * data.newLines[dayKey]    = number of new lines learned that day
+ * data.studies[studyId]    = { url, title, added, removed? }   Lichess studies (removed = deleted at)
  */
 export const data = {};
 
 function defaults() {
   return {
     version: 1, settings: structuredClone(DEFAULT_SETTINGS), sources: {}, chapters: {}, selection: {},
-    cards: {}, notes: {}, log: [], sessions: [], newLines: {},
+    cards: {}, notes: {}, log: [], sessions: [], newLines: {}, studies: {},
   };
 }
 
@@ -52,48 +51,35 @@ export function emit(type, detail) {
   bus.dispatchEvent(new CustomEvent(type, { detail }));
 }
 
-/** Fill in settings that are missing (e.g. data written by an older version). */
+/**
+ * Bring data written by an older version (or by the other device) up to date: fill in missing
+ * settings, drop removed ones, and give old SM-2 cards their FSRS values. Runs after every load and sync.
+ */
 export function normalizeSettings() {
-  const s = data.settings || {};
-  data.settings = { ...DEFAULT_SETTINGS, ...s, srs: { ...DEFAULT_SRS, ...(s.srs || {}) } };
+  const s = { ...(data.settings || {}) };
+  REMOVED_SETTINGS.forEach(k => delete s[k]);
+  const srs = s.srs || {};
+  data.settings = {
+    ...DEFAULT_SETTINGS, ...s,
+    srs: Object.fromEntries(Object.entries(DEFAULT_SRS).map(([k, v]) => [k, srs[k] ?? v])),
+  };
+  for (const card of Object.values(data.cards || {})) toFsrs(card);
 }
 
 export async function loadUserData() {
   const raw = await api.loadUserData();
   Object.assign(data, defaults(), raw);
   normalizeSettings();
-  // v2: the old default learning steps (10 min, 4 h) made you come back the same day
-  if ((data.settingsVersion || 1) < 2) {
-    if (JSON.stringify(data.settings.srs.learningSteps) === '[10,240]') {
-      data.settings.srs.learningSteps = [10];
-      // moves waiting for the old 4-hour step were answered correctly: review them tomorrow instead
-      // (moves that are already due stay due and graduate when you answer them)
-      const now = Date.now();
-      const tomorrow = dayStart(now, data.settings.srs) + DAY;
-      for (const c of Object.values(data.cards)) {
-        if (c.state === 'learning' && c.step >= 1 && c.due > now) Object.assign(c, { state: 'review', step: 0, ivl: 1, due: tomorrow });
-      }
-    }
-    data.settingsVersion = 2;
-  }
-  // v3: reviews only ask the moves that are due (the rest is played for you)
-  if (data.settingsVersion < 3) {
-    data.settings.autoplayKnown = true;
-    data.settingsVersion = 3;
-  }
-  // v4: two learning stages instead of four
-  if (data.settingsVersion < 4) {
-    if (JSON.stringify(data.settings.learnStages) === '[6,10,15]') data.settings.learnStages = [10];
-    data.settingsVersion = 4;
-  }
   // v5: the opponent replies faster (stamped, or a sync would bring the old value back)
-  if (data.settingsVersion < 5) {
+  if ((data.settingsVersion || 1) < 5) {
     if (data.settings.autoplayDelay === 450) {
       data.settings.autoplayDelay = DEFAULT_SETTINGS.autoplayDelay;
       stamp('settings');
     }
     data.settingsVersion = 5;
   }
+  // v6 (2.0): FSRS scheduling and one-button sessions – the cards were converted above
+  if (data.settingsVersion < 6) data.settingsVersion = 6;
 }
 
 let dirty = false;
@@ -168,10 +154,17 @@ document.addEventListener('visibilitychange', () => {
 
 export const lib = { sources: [], chapters: new Map(), games: new Map(), scannedAt: 0 };
 
+/** Lichess studies you added (and did not remove since). */
+export function activeStudyIds() {
+  return Object.entries(data.studies || {}).filter(([, s]) => !s.removed || s.added > s.removed).map(([id]) => id);
+}
+
 export async function loadLibrary() {
   const r = await api.library();
-  lib.sources = r.sources;
-  lib.scannedAt = r.scannedAt;
+  const studies = (await Promise.all(activeStudyIds().map(id => studySource(id, data.studies[id]).catch(() => null)))).filter(Boolean);
+  lib.sources = [...studies, ...r.sources];
+  // part of the repertoire cache key: a changed study must rebuild the lines
+  lib.scannedAt = `${r.scannedAt}|${studies.map(s => `${s.studyId}@${s.lastModified || s.fetchedAt}`).join(',')}`;
   lib.chapters.clear();
   lib.games.clear();
   for (const src of lib.sources) {
@@ -191,6 +184,36 @@ export async function loadLibrary() {
   }
   chapterTexts.clear();
   emit('library');
+}
+
+const STUDY_CHECK_INTERVAL = 30 * 60 * 1000;
+const studyCheckedAt = new Map(); // studyId -> time of the last check on Lichess
+
+/**
+ * Check your Lichess studies for changes (at most every 30 minutes each; studies not on this
+ * device yet, e.g. added on the other device, are downloaded right away). Reloads the library if
+ * anything changed. Never throws: offline, the last downloaded version is used.
+ */
+export async function refreshStudies({ force = false } = {}) {
+  let changed = false;
+  const onDevice = new Set(lib.sources.filter(s => s.kind === 'lichess').map(s => s.studyId));
+  for (const id of activeStudyIds()) {
+    const due = force || !onDevice.has(id) || Date.now() - (studyCheckedAt.get(id) || 0) > STUDY_CHECK_INTERVAL;
+    if (!due) continue;
+    try {
+      if (await refreshStudy(id)) changed = true;
+      studyCheckedAt.set(id, Date.now());
+    } catch (e) {
+      console.warn(`Lichess study ${id}:`, e.message);
+    }
+  }
+  // a study removed on the other device disappears here too
+  const active = new Set(activeStudyIds());
+  if (changed || [...onDevice].some(id => !active.has(id))) {
+    await loadLibrary();
+    emit('studies');
+  }
+  return changed;
 }
 
 const isPlaceholder = v => !v || ['?', '-', ''].includes(v.trim());
@@ -239,7 +262,8 @@ export function sourceTitle(src) {
 
 /** Side the user plays for a game: explicit selection, else chapter default, else source default. */
 export function defaultColor(meta) {
-  return data.chapters[meta.chapter.id]?.color || data.sources[meta.chapter.source.id]?.color || null;
+  return data.chapters[meta.chapter.id]?.color || data.sources[meta.chapter.source.id]?.color
+    || meta.chapter.orientation || null; // a Lichess chapter knows its side
 }
 
 export function gameColor(gid) {
@@ -260,7 +284,7 @@ const chapterTexts = new Map(); // chapterId -> Promise<splitGames result>
 const stampOf = ch => `${PARSER_VERSION}:${ch.mtime}:${ch.size}`;
 
 function chapterGames(ch) {
-  if (!chapterTexts.has(ch.id)) chapterTexts.set(ch.id, api.pgn(ch.id).then(splitGames));
+  if (!chapterTexts.has(ch.id)) chapterTexts.set(ch.id, (isStudyId(ch.id) ? chapterPgn(ch.id) : api.pgn(ch.id)).then(splitGames));
   return chapterTexts.get(ch.id);
 }
 
