@@ -1,6 +1,7 @@
 import { h, clear, pct, fmtDuration, fmtDate } from '../util.js';
 import { data, lib, sourceTitle, gameTitle } from '../store.js';
 import { repertoire } from '../training.js';
+import { sanPath } from '../pgn.js';
 import { L, byDay, streak, longestStreak, retention, studyTime } from '../analytics.js';
 import { dayKey, dayStart, DAY, cardCategory, describeInterval } from '../srs.js';
 import { categoryCounts, stackBar, legend, loadingBox } from '../components.js';
@@ -224,7 +225,10 @@ export async function render(root) {
         h('td.r.num', r.due || '–')))))));
 
   // ---------------------------------------------------------------- hardest moves
+  // only moves of the current repertoire, shown with the chapter they are in now
   const hardest = Object.entries(data.cards)
+    .filter(([k]) => set.positions.has(k))
+    .map(([k, c]) => [k, { ...c, g: set.positions.get(k).gid, p: sanPath(set.positions.get(k).node).join(' ') }])
     .filter(([, c]) => c.lapses > 0 || (c.d ?? 5) >= 6)
     .sort((a, b) => b[1].lapses - a[1].lapses || (b[1].d ?? 5) - (a[1].d ?? 5))
     .slice(0, 20);

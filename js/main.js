@@ -104,6 +104,7 @@ async function prepareDevice() {
     const status = h('div.loading', 'Downloading your courses…');
     view.replaceChildren(status);
     await syncNow({ onProgress: (i, n) => { status.textContent = `Downloading your courses… ${i}/${n}`; } });
+    await refreshStudies(); // the repertoire may consist of Lichess studies only
     if (!lib.sources.length) {
       view.replaceChildren(h('div.panel.error',
         h('h2', 'Could not download your courses'),
