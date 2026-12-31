@@ -9,6 +9,7 @@ import { isStudyId, studySource, chapterPgn, refreshStudy } from './lichess.js';
 export const DEFAULT_SETTINGS = {
   maxMoves: 25, // training depth per line, in full moves
   newLinesPerDay: 5,
+  lichessUser: '', // your Lichess account, for comparing your games with your repertoire
   learnChunk: 4, // new moves of yours shown together before you play them back
   sessionMinutes: 10, // length of a training session
   boardTheme: 'brown',

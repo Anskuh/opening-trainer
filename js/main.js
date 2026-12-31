@@ -10,11 +10,12 @@ import * as library from './views/library.js';
 import * as study from './views/study.js';
 import * as train from './views/train.js';
 import * as stats from './views/stats.js';
+import * as games from './views/games.js';
 import * as notes from './views/notes.js';
 import * as settings from './views/settings.js';
 import { renderSetup } from './views/setup.js';
 
-const routes = { home, library, study, train, stats, notes, settings };
+const routes = { home, library, study, train, stats, games, notes, settings };
 let cleanup = null;
 let routeToken = 0;
 let routeName = 'home';
