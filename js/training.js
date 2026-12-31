@@ -303,11 +303,9 @@ function secondsPerMove() {
   return Math.min(15, Math.max(3, recent[Math.floor(recent.length / 2)] / 1000 + 1.5));
 }
 
-/** Moves of a review line you will actually be asked (the rest is played for you). */
-function askedMoves(line, now) {
-  const cfg = data.settings.srs;
-  return line.user.filter(u => (u.idx >= (line.startIdx || 0))
-    && (moveNo(line.nodes[u.idx]) <= EARLY_MOVES || isDue(data.cards[u.key], now, cfg))).length;
+/** Moves of a review line you will be asked: all of yours in it (variations are played as a whole). */
+function askedMoves(line) {
+  return line.user.filter(u => u.idx >= (line.startIdx || 0)).length;
 }
 
 /**
@@ -319,7 +317,7 @@ function askedMoves(line, now) {
 export function planSession(set, minutes, now = Date.now()) {
   const reviews = groupReviewLines(reviewLines(set, now));
   const perMove = secondsPerMove();
-  const reviewSeconds = reviews.reduce((sum, l) => sum + askedMoves(l, now) * perMove + 3, 0);
+  const reviewSeconds = reviews.reduce((sum, l) => sum + askedMoves(l) * perMove + 3, 0);
   const budget = minutes * 60;
   const fits = reviewSeconds <= 0.7 * budget;
   return {

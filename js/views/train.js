@@ -2,12 +2,12 @@ import { h, clear, sleep, shuffle, pct, fmtDuration } from '../util.js';
 import { data, lib, save, saveNow, gameTitle, chapterTitle, sourceTitle, isModelGame, gameColor } from '../store.js';
 import {
   repertoire, buildTrainingSet, newLines, recordNewLine, cardRef, filterSet, trainedSources, reviewPlan,
-  findConflicts, planSession, isLateSlip, moveNo, EARLY_MOVES,
+  findConflicts, planSession, isLateSlip,
 } from '../training.js';
 import { conflictBanner } from '../conflicts.js';
 import { createBoard, nodeShapes } from '../board.js';
 import { normFen, moveNumber, nagText, isBadMove, NAG_NAMES, MOVE_NAGS } from '../pgn.js';
-import { grade as srsGrade, countsAsReview, isDue, AGAIN, HARD, GOOD, EASY, GRADE_NAMES } from '../srs.js';
+import { grade as srsGrade, countsAsReview, AGAIN, HARD, GOOD, EASY, GRADE_NAMES } from '../srs.js';
 import { logReview } from '../analytics.js';
 import { sound } from '../sound.js';
 import { loadingBox, reviewAdvice } from '../components.js';
@@ -15,6 +15,7 @@ import { trainPanel, rememberedScope, rememberScope } from '../train-panel.js';
 import { pauseSync } from '../sync.js';
 
 const SLOW_SECONDS = 20; // a correct move slower than this counts as Hard
+const WRONG_PAUSE = 1100; // ms the right move is shown after a miss before the line goes on
 const KIND_LABELS = { review: 'Review', new: 'New line', retry: 'Once more', practice: 'Practice' };
 
 export async function render(root, { parts, query }) {
@@ -289,34 +290,27 @@ async function runSession(root, mode, query) {
   }
 
   // ---------------------------------------------------------------- asking one move
-  /** Waits for the right move. isNew: never seen before (guess first – the arrow appears after one miss). */
+  /**
+   * Waits for your move. A wrong move doesn't stop the line: the right move is shown with an arrow
+   * and played for you a moment later (graded Again), so you keep going through the variation.
+   * isNew: never seen before (guess first).
+   */
   function askMove(line, idx, { isNew }) {
     const node = line.nodes[idx];
     const prev = node.parent;
-    const showAfter = isNew ? 1 : 2; // mistakes before the answer arrow appears
     return new Promise(resolve => {
-      abortAsk = () => {
+      let settled = false;
+      const done = res => {
+        if (settled) return;
+        settled = true;
         onUserMove = null;
-        resolve(null);
+        resolve(res);
       };
-      let mistakes = 0;
+      abortAsk = () => done(null);
       let hint = 0; // hints you asked for (1 = piece, 2 = move)
-      let autoShown = false; // answer shown automatically after too many mistakes
       const t0 = performance.now();
       const hintShapes = level => (level >= 2 ? [{ orig: node.from, dest: node.to, brush: 'green' }]
         : level === 1 ? [{ orig: node.from, brush: 'green' }] : []);
-      misclickBtn.hidden = true;
-      misclickBtn.onclick = () => {
-        if (!mistakes) return;
-        mistakes--;
-        stats.mistakes--;
-        if (autoShown && mistakes < showAfter) {
-          autoShown = false;
-          board.setShapes(hintShapes(hint));
-        }
-        misclickBtn.hidden = mistakes === 0;
-        setFeedback('', 'Misclick – no problem', 'That mistake doesn’t count. Play your move.');
-      };
       board.set(prev.fen, { movable: line.color, lastMove: prev.from ? [prev.from, prev.to] : undefined, promotionHint: node.promotion });
       const showHint = level => {
         hint = Math.max(hint, level);
@@ -329,17 +323,15 @@ async function runSession(root, mode, query) {
       onUserMove = mv => {
         lastActivity = Date.now();
         if (mv.from === node.from && mv.to === node.to) {
-          onUserMove = null;
           hintBtn.disabled = answerBtn.disabled = true;
-          misclickBtn.hidden = true;
           board.set(node.fen, { lastMove: [node.from, node.to], shapes: nodeShapes(node) });
           sound.move(node.san);
           const ms = performance.now() - t0;
           let g;
-          if (mistakes > 0 || hint >= 2) g = AGAIN;
+          if (hint >= 2) g = AGAIN;
           else if (isNew) g = hint === 1 ? GOOD : EASY; // found it yourself: you knew it
           else g = hint === 1 || ms > SLOW_SECONDS * 1000 ? HARD : GOOD;
-          resolve({ g, ms, mistakes, hint });
+          done({ g, ms, hint });
           return;
         }
         board.reset();
@@ -356,22 +348,32 @@ async function runSession(root, mode, query) {
           if (sibling.comment) coachItem(sibling, 'Book on the alternative:');
           return;
         }
-        mistakes++;
+        // a miss: show the right move, play it for you, carry on with the line
         stats.mistakes++;
         sound.bad();
         board.flash('bad');
-        misclickBtn.hidden = false;
+        hintBtn.disabled = answerBtn.disabled = true;
+        onUserMove = () => board.reset(); // no more tries on this move
         const why = sibling ? sibling.nags.filter(n => NAG_NAMES[n]).map(n => NAG_NAMES[n]).join(', ') : '';
-        if (mistakes >= showAfter) {
-          autoShown = true;
-          board.setShapes(hintShapes(2));
-          setFeedback('bad', isNew ? `Not ${mv.san} – this is the move` : `${mv.san} is not the move – here it is`,
-            node.comment ? 'Play the arrow move; the author explains it right after.' : 'Play the arrow move to continue.');
-        } else if (sibling) {
-          setFeedback('bad', `${mv.san}${nagText(sibling, true)} – ${why || 'not your repertoire move'}`, sibling.comment || 'Try again.');
-        } else {
-          setFeedback('bad', `${mv.san} is not the move`, 'Try again.');
-        }
+        board.setShapes(hintShapes(2));
+        let misclick = false;
+        misclickBtn.hidden = false;
+        misclickBtn.onclick = () => {
+          misclick = true;
+          misclickBtn.hidden = true;
+          stats.mistakes--;
+          setFeedback('', 'Misclick – no problem', `${node.san} counts as known.`);
+        };
+        setFeedback('bad', `Not ${mv.san}${sibling ? nagText(sibling, true) : ''} – it’s ${node.san}`,
+          sibling && (why || sibling.comment) ? [why, sibling.comment].filter(Boolean).join(' – ') : '');
+        if (sibling?.comment) coachItem(sibling, `Book on ${mv.san}:`);
+        setTimeout(() => {
+          if (settled) return;
+          board.set(node.fen, { lastMove: [node.from, node.to], shapes: [{ orig: node.from, dest: node.to, brush: 'green' }] });
+          sound.move(node.san);
+          const ms = performance.now() - t0;
+          done(misclick ? { g: isNew ? EASY : GOOD, ms, hint } : { g: AGAIN, ms, hint, wrong: `${mv.san}` });
+        }, WRONG_PAUSE);
       };
     });
   }
@@ -393,6 +395,7 @@ async function runSession(root, mode, query) {
     board.set(first.parent.fen, { lastMove: first.parent.from ? [first.parent.from, first.parent.to] : undefined });
     const userIdx = new Map(line.user.map(u => [u.idx, u.key]));
     let asked = 0;
+    let afterMiss = false;
     const pendingComments = []; // the opponent's comments are shown after your reply (they can give it away)
     const forgiven = []; // late single slips graded Hard – if a second miss follows, they count fully
     const meta = lib.games.get(line.gid);
@@ -408,6 +411,12 @@ async function runSession(root, mode, query) {
     for (let i = start; i < line.nodes.length; i++) {
       if (cancelled) return null;
       const node = line.nodes[i];
+      if (afterMiss) {
+        // let the correction sink in before the line goes on
+        await sleep(WRONG_PAUSE);
+        afterMiss = false;
+        if (cancelled) return null;
+      }
       drawLineMoves(line, i, missed);
       if (!userIdx.has(i)) {
         // opponent move; after going back to a branch, a moment to see where the board is first
@@ -418,20 +427,11 @@ async function runSession(root, mode, query) {
         pendingComments.push([node, 'Opponent:']);
         continue;
       }
+      // every move of the variation is yours to play – the line is learned and reviewed as a whole
       const key = userIdx.get(i);
       const card = data.cards[key];
-      const due = card && isDue(card, Date.now(), settings.srs);
-      if ((kind === 'review' || kind === 'new') && card && !due && moveNo(node) > EARLY_MOVES) {
-        // a later move you know that is not due: played for you
-        await sleep(settings.autoplayDelay);
-        if (cancelled) return null;
-        board.set(node.fen, { lastMove: [node.from, node.to] });
-        sound.move(node.san);
-        for (const [n, who] of pendingComments.splice(0)) coachItem(n, who);
-        continue;
-      }
-      if (!card && kind !== 'practice') setFeedback('info', 'New move – what would you play?', 'Have a guess. The right move is shown after a miss.');
-      else if (kind !== 'new' || card) setFeedback('', 'Your move', due ? 'This move is due for review.' : '');
+      if (!card && kind !== 'practice') setFeedback('info', 'New move – what would you play?', 'Have a guess. If it’s wrong, the right move is shown and the line goes on.');
+      else if (!asked && kind !== 'new') setFeedback('', 'Your move', where);
       const res = await askMove(line, i, { isNew: !card && !practice });
       if (!res || cancelled) return null;
       asked++;
@@ -455,14 +455,33 @@ async function runSession(root, mode, query) {
       if (forgive) forgiven.push(graded);
 
       if (res.g !== AGAIN) {
+        misclickBtn.hidden = true;
         board.flash('good');
         sound.good();
+        setFeedback('good', `${node.san} ✓${!card ? ' – you found it yourself' : g === HARD ? ' (a bit slow – marked Hard)' : ''}`, '');
+      } else {
+        afterMiss = !!res.wrong;
+        const missTitle = res.wrong ? `Not ${res.wrong} – it’s ${node.san}` : `${node.san} – shown`;
+        setFeedback('bad', missTitle, practice ? ''
+          : forgive ? 'Late in the line, so it comes back in a few days. Keep going.'
+            : 'This line comes back at the end of the session. Keep going.');
+        // misclick: take the miss back (until your next move)
+        misclickBtn.hidden = !res.wrong;
+        misclickBtn.onclick = () => {
+          misclickBtn.hidden = true;
+          missed.delete(i);
+          stats.mistakes--;
+          stats.correct++;
+          const f = forgiven.indexOf(graded);
+          if (f >= 0) forgiven.splice(f, 1);
+          const g2 = card ? GOOD : EASY;
+          graded.regrade(g2);
+          stats.graded[g]--;
+          stats.graded[g2] = (stats.graded[g2] || 0) + 1;
+          setFeedback('', 'Misclick – no problem', `${node.san} counts as known.`);
+          drawLineMoves(line, i, missed);
+        };
       }
-      const title = res.g !== AGAIN
-        ? `${node.san} ✓${!card ? ' – you found it yourself' : g === HARD ? ' (a bit slow – marked Hard)' : ''}`
-        : forgive ? `${node.san} – late in the line, so it comes back in a few days`
-          : !card ? `${node.san} – learned, it comes back soon` : `${node.san} – you’ll repeat this line at the end`;
-      setFeedback(res.g === AGAIN ? 'bad' : 'good', title, '');
       for (const [n, who] of pendingComments.splice(0)) coachItem(n, who);
       coachItem(node, 'Book:');
       noteItem(node.fen);
@@ -477,7 +496,7 @@ async function runSession(root, mode, query) {
     const last = line.nodes[line.nodes.length - 1];
     if (!userIdx.has(line.nodes.length - 1)) noteItem(last.fen);
     save('cards');
-    return { asked, missed: missed.size, lastHasComment: !!(last.comment || last.pre) };
+    return { asked, missedSet: missed, get missed() { return missed.size; }, lastHasComment: !!(last.comment || last.pre) };
   }
 
   // ---------------------------------------------------------------- main loop
@@ -628,13 +647,13 @@ async function runSession(root, mode, query) {
       }
       // missed something, or brand new: once more at the end of the session (at most twice)
       const tries = item.tries || 0;
-      if (kind === 'retry') {
-        if (!res.missed) stats.fixed++;
-      }
-      if (!practice && (kind === 'new' || res.missed) && tries < 2) {
-        retryQ.push({ line, tries: tries + 1 });
-        stats.retried += tries === 0 ? 1 : 0;
-      }
+      const queueRetry = () => {
+        if (kind === 'retry' && !res.missed) stats.fixed++;
+        if (!practice && (kind === 'new' || res.missed) && tries < 2) {
+          retryQ.push({ line, tries: tries + 1 });
+          stats.retried += tries === 0 ? 1 : 0;
+        }
+      };
       saveNow('cards');
       updateStatus();
       sound.done();
@@ -645,11 +664,15 @@ async function runSession(root, mode, query) {
         setFeedback(perfect ? 'good' : 'bad', perfect ? `Branch ${line.part}/${line.parts} ✓` : `Branch ${line.part}/${line.parts} – ${res.missed} mistake${res.missed > 1 ? 's' : ''}`,
           'Going back to where the next branch starts…');
         await sleep(1800);
+        misclickBtn.hidden = true;
+        queueRetry();
         continue;
       }
       setFeedback(perfect ? 'good' : 'bad', perfect ? 'Line complete ✓' : `Line complete – ${res.missed} mistake${res.missed > 1 ? 's' : ''}`,
         res.missed && !practice && tries < 2 ? 'You’ll play this line once more at the end.' : 'Read the comments below, then continue.');
       await waitNext();
+      misclickBtn.hidden = true;
+      queueRetry();
       if (cancelled && !skip) break;
     }
     if (!finished) finish();
