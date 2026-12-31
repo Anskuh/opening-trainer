@@ -35,6 +35,7 @@ export async function render(root) {
   root.append(h('div.panel', h('h2', 'Training'), h('div.settings-grid',
     row('Target recall', recall, 'How sure you want to be of remembering a move when it comes back. Lower means fewer reviews but more forgotten moves. Scheduling uses FSRS, the scheduler of Anki.'),
     row('New lines per day', num(s, 'newLinesPerDay', { min: 0, max: 200 }), 'New lines only get time in a session when your due reviews fit – with a backlog you catch up first.'),
+    row('New moves shown at once', num(s, 'learnChunk', { min: 1, max: 10 }), 'A new line is learned in chunks: the trainer shows this many of your new moves (with the replies), then you play them back – then the next chunk.'),
     row('Line depth (moves)', num(s, 'maxMoves', { min: 2, max: 80 }), 'Lines are cut off after this many full moves. New lines are learned up to move 10 first, then deeper.'),
     row('Away detection (minutes)', num(s, 'afkMinutes', { min: 0, max: 60 }), 'A training session stops after this long without any activity. The time away is not counted as study time. 0 = off.'),
     row('Opponent reply delay (ms)', num(s, 'autoplayDelay', { min: 0, max: 3000, step: 50 })),

@@ -15,6 +15,7 @@ import { trainPanel, rememberedScope, rememberScope } from '../train-panel.js';
 import { pauseSync } from '../sync.js';
 
 const SLOW_SECONDS = 20; // a correct move slower than this counts as Hard
+const DEMO_STEP = 900; // ms per move when a chunk of a new line is shown
 const WRONG_PAUSE = 1100; // ms the right move is shown after a miss before the line goes on
 const KIND_LABELS = { review: 'Review', new: 'New line', retry: 'Once more', practice: 'Practice' };
 
@@ -178,6 +179,7 @@ async function runSession(root, mode, query) {
   const answerBtn = h('button.btn', { title: 'Show the move (S)' }, 'Show move');
   const misclickBtn = h('button.btn.ghost', { hidden: true, title: 'That was a misclick – undo the mistake (U)' }, '↶ Misclick');
   const nextBtn = h('button.btn.primary', { hidden: true, title: 'Space / Enter' }, 'Next ▶');
+  const againBtn = h('button.btn', { hidden: true, title: 'Show these moves again (R)' }, '↻ Show again');
   const skipBtn = h('button.btn.ghost', { title: 'Skip this line' }, 'Skip line');
   const studyLink = h('a.btn.ghost', { title: 'Open this line in Study' }, 'Open in Study');
 
@@ -187,7 +189,7 @@ async function runSession(root, mode, query) {
       h('div.drill-status', kindText, h('span.muted', label), h('div.spacer'), statusText),
       h('div.progress', progressBar),
       feedback,
-      h('div.row', hintBtn, answerBtn, misclickBtn, nextBtn, h('div.spacer'), studyLink, skipBtn,
+      h('div.row', hintBtn, answerBtn, misclickBtn, againBtn, nextBtn, h('div.spacer'), studyLink, skipBtn,
         h('button.btn.ghost', { onclick: () => finish() }, 'Stop')),
       lineMoves,
       coach)));
@@ -403,14 +405,75 @@ async function runSession(root, mode, query) {
     studyLink.title = `Open in Study: ${gameTitle(meta.headers)}`;
     const where = `${gameTitle(meta.headers)} · ${chapterTitle(meta.chapter)}`;
 
-    if (kind === 'new') setFeedback('info', 'New line – find the moves yourself', `If you don’t know a move, just try: the right one is shown after a miss. ${where}`);
+    if (kind === 'new') setFeedback('info', 'New line – watch a few moves, then play them', where);
     else if (kind === 'retry') setFeedback('info', 'Once more, to make it stick', where);
     else if (line.continuation) setFeedback('info', `↩ Back to move ${moveNumber(first.parent, true)} ${first.parent.san}`, `Branch ${line.part} of ${line.parts} – watch the opponent’s new move.`);
     else setFeedback('', 'Your move', where);
 
+    // ---- learning in chunks: show a few of your new moves (with the replies), then you play them back
+    const chunkSize = Math.max(1, settings.learnChunk || 4);
+    let demoUntil = -1; // last index of the chunk you're playing back
+    const shown = new Set(); // comments already shown in the demo
+    const chunkEnd = from => {
+      let count = 0;
+      let end = from;
+      for (const u of line.user) {
+        if (u.idx < from) continue;
+        if (!data.cards[u.key]) count++;
+        end = u.idx;
+        if (count >= chunkSize) break;
+      }
+      return end;
+    };
+    const demo = async (from, to) => {
+      const base = line.nodes[from].parent;
+      const yours = line.user.filter(u => u.idx >= from && u.idx <= to).length;
+      hintBtn.disabled = answerBtn.disabled = true;
+      misclickBtn.hidden = true;
+      for (;;) {
+        setFeedback('info', `Watch – ${yours} move${yours === 1 ? '' : 's'} to remember`,
+          `${moveNumber(line.nodes[from], true)} … ${moveNumber(line.nodes[to], true)} ${line.nodes[to].san}. Then you play them yourself.`);
+        board.set(base.fen, { lastMove: base.from ? [base.from, base.to] : undefined });
+        await sleep(500);
+        for (let j = from; j <= to; j++) {
+          if (cancelled) return false;
+          const n = line.nodes[j];
+          const mine = userIdx.has(j);
+          if (mine) {
+            board.setShapes([{ orig: n.from, dest: n.to, brush: 'green' }]);
+            await sleep(DEMO_STEP);
+            if (cancelled) return false;
+          }
+          board.set(n.fen, { lastMove: [n.from, n.to], shapes: mine ? [{ orig: n.from, dest: n.to, brush: 'green' }] : [] });
+          sound.move(n.san);
+          drawLineMoves(line, j + 1, missed);
+          if (!shown.has(j)) {
+            shown.add(j);
+            coachItem(n, mine ? 'Book:' : 'Opponent:');
+          }
+          await sleep(DEMO_STEP);
+        }
+        if (cancelled) return false;
+        setFeedback('info', 'Got it?', 'Now play these moves yourself. ↻ Show again if you want to see them once more.');
+        const choice = await waitNext('Now I play ▶', { again: true });
+        if (cancelled) return false;
+        if (choice !== 'again') break;
+      }
+      board.set(base.fen, { lastMove: base.from ? [base.from, base.to] : undefined });
+      setFeedback('', 'Your turn', 'Play the moves you just saw.');
+      return true;
+    };
+
     for (let i = start; i < line.nodes.length; i++) {
       if (cancelled) return null;
       const node = line.nodes[i];
+      if (kind === 'new' && i > demoUntil && userIdx.has(i) && !data.cards[userIdx.get(i)]) {
+        // the next new move of yours: show it and the following ones as a chunk
+        demoUntil = chunkEnd(i);
+        // the opponent's move before it was already played – start the demo from your move
+        if (!(await demo(i, demoUntil))) return null;
+        afterMiss = false;
+      }
       if (afterMiss) {
         // let the correction sink in before the line goes on
         await sleep(WRONG_PAUSE);
@@ -430,9 +493,10 @@ async function runSession(root, mode, query) {
       // every move of the variation is yours to play – the line is learned and reviewed as a whole
       const key = userIdx.get(i);
       const card = data.cards[key];
-      if (!card && kind !== 'practice') setFeedback('info', 'New move – what would you play?', 'Have a guess. If it’s wrong, the right move is shown and the line goes on.');
+      const demoed = i <= demoUntil;
+      if (demoed) { /* just shown */ } else if (!card && kind !== 'practice') setFeedback('info', 'New move – what would you play?', 'Have a guess. If it’s wrong, the right move is shown and the line goes on.');
       else if (!asked && kind !== 'new') setFeedback('', 'Your move', where);
-      const res = await askMove(line, i, { isNew: !card && !practice });
+      const res = await askMove(line, i, { isNew: !card && !practice && !demoed });
       if (!res || cancelled) return null;
       asked++;
       stats.moves++;
@@ -458,7 +522,7 @@ async function runSession(root, mode, query) {
         misclickBtn.hidden = true;
         board.flash('good');
         sound.good();
-        setFeedback('good', `${node.san} ✓${!card ? ' – you found it yourself' : g === HARD ? ' (a bit slow – marked Hard)' : ''}`, '');
+        setFeedback('good', `${node.san} ✓${!card && !demoed ? ' – you found it yourself' : g === HARD ? ' (a bit slow – marked Hard)' : ''}`, '');
       } else {
         afterMiss = !!res.wrong;
         const missTitle = res.wrong ? `Not ${res.wrong} – it’s ${node.san}` : `${node.san} – shown`;
@@ -474,7 +538,7 @@ async function runSession(root, mode, query) {
           stats.correct++;
           const f = forgiven.indexOf(graded);
           if (f >= 0) forgiven.splice(f, 1);
-          const g2 = card ? GOOD : EASY;
+          const g2 = card || demoed ? GOOD : EASY;
           graded.regrade(g2);
           stats.graded[g]--;
           stats.graded[g2] = (stats.graded[g2] || 0) + 1;
@@ -482,8 +546,8 @@ async function runSession(root, mode, query) {
           drawLineMoves(line, i, missed);
         };
       }
-      for (const [n, who] of pendingComments.splice(0)) coachItem(n, who);
-      coachItem(node, 'Book:');
+      for (const [n, who] of pendingComments.splice(0)) if (!shown.has(line.nodes.indexOf(n))) coachItem(n, who);
+      if (!shown.has(i)) coachItem(node, 'Book:');
       noteItem(node.fen);
     }
     drawLineMoves(line, line.nodes.length, missed);
@@ -500,22 +564,26 @@ async function runSession(root, mode, query) {
   }
 
   // ---------------------------------------------------------------- main loop
-  const waitNext = (label = 'Next ▶') => new Promise(resolve => {
+  const waitNext = (label = 'Next ▶', { again = false } = {}) => new Promise(resolve => {
     nextBtn.textContent = label;
     nextBtn.hidden = false;
+    againBtn.hidden = !again;
     nextBtn.focus();
-    const go = () => {
-      nextBtn.hidden = true;
+    const go = (choice = 'next') => {
+      nextBtn.hidden = againBtn.hidden = true;
       document.removeEventListener('keydown', key);
-      resolve();
+      resolve(choice);
     };
     const key = e => {
       if (e.key === ' ' || e.key === 'Enter') {
         e.preventDefault();
         go();
+      } else if (again && e.key === 'r') {
+        go('again');
       }
     };
-    nextBtn.onclick = go;
+    nextBtn.onclick = () => go();
+    againBtn.onclick = () => go('again');
     document.addEventListener('keydown', key);
   });
 
