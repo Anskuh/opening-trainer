@@ -31,7 +31,41 @@
     </nav>
     <span class="save-state" id="save-state"></span>
   </header>
-  <main id="view"><div class="loading">Loading…</div></main>
+  <main id="view"><div class="loading" id="boot-loading">Loading…</div></main>
   <script type="module" src="js/main.js"></script>
+  <script>
+    // Safety net: if the app does not start (for example a broken offline copy), offer a repair that
+    // throws away the stored app files and loads them fresh. Your training data is not touched.
+    (function () {
+      function offerRepair(why) {
+        var view = document.getElementById('view');
+        if (!view || !document.getElementById('boot-loading') || document.getElementById('repair-app')) return;
+        view.innerHTML = '<div class="panel error"><h2>The app did not start</h2>'
+          + '<p>Tap Repair to download the app files again. Your training data stays as it is.</p>'
+          + '<p><button class="btn primary" id="repair-app">Repair app</button></p>'
+          + '<pre style="white-space:pre-wrap;font-size:12px;opacity:.7"></pre></div>';
+        view.querySelector('pre').textContent = why || '';
+        document.getElementById('repair-app').onclick = async function () {
+          this.disabled = true;
+          this.textContent = 'Repairing…';
+          try {
+            var regs = navigator.serviceWorker ? await navigator.serviceWorker.getRegistrations() : [];
+            for (var r of regs) await r.unregister();
+            if (window.caches) for (var k of await caches.keys()) if (k.indexOf('opening-trainer-') === 0) await caches.delete(k);
+            // refresh the browser's own copies too, so the reload cannot pick up an old file
+            var list = await (await fetch('precache.json?t=' + Date.now(), { cache: 'no-store' })).json();
+            await Promise.all(list.files.filter(function (f) { return !/\.(wasm|png)$/.test(f); })
+              .map(function (f) { return fetch(f, { cache: 'reload' }).catch(function () {}); }));
+          } catch (e) { /* reload anyway */ }
+          if (location.hash !== '#/') history.replaceState(null, '', location.pathname + location.search + '#/');
+          location.reload();
+        };
+      }
+      var firstError = '';
+      window.addEventListener('error', function (e) { if (!firstError) firstError = String(e.message || e.error || ''); }, true);
+      document.querySelector('script[type=module]').addEventListener('error', function () { offerRepair('Could not load the app code.'); });
+      setTimeout(function () { offerRepair(firstError); }, 12000);
+    })();
+  </script>
 </body>
 </html>
